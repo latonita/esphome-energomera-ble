@@ -24,6 +24,7 @@
 
 static constexpr uint32_t BOOT_TIMEOUT_MS = 10 * 1000;
 static constexpr uint32_t SAFEGUARD_INTERVAL_MS = 30 * 1000;
+static constexpr uint32_t RESPONSE_TIMEOUT_MS = 10 * 1000;
 
 namespace esphome {
 namespace energomera_ble {
@@ -222,11 +223,19 @@ void EnergomeraBleComponent::loop() {
         SET_STATE(FsmState::ERROR);
       } else if (this->tx_data_remaining_ == 0) {
         SET_STATE(FsmState::READING_RESPONSE);
+        this->set_timeout("energomera_response", RESPONSE_TIMEOUT_MS, [this]() {
+          if (this->state_ != FsmState::READING_RESPONSE)
+            return;
+          ESP_LOGW(TAG, "No response from meter within %u ms", (unsigned) RESPONSE_TIMEOUT_MS);
+          SET_STATE(FsmState::ERROR);
+          this->parent_->disconnect();
+        });
       }
     } break;
 
     case FsmState::READING_RESPONSE: {
       if (this->flags_.rx_reply) {
+        this->cancel_timeout("energomera_response");
         SET_STATE(FsmState::GOT_RESPONSE);
       }
     } break;
@@ -540,6 +549,8 @@ bool EnergomeraBleComponent::ble_discover_characteristics_() {
       result = false;
     } else {
       this->ch_handle_tx_ = chr->handle;
+      this->tx_properties_ = chr->properties;
+      ESP_LOGD(TAG, "TX characteristic: handle = 0x%04X, properties = 0x%02X", chr->handle, chr->properties);
     }
   }
   auto *descr = this->parent_->get_config_descriptor(this->ch_handle_tx_);
@@ -644,9 +655,11 @@ bool EnergomeraBleComponent::ble_send_next_fragment_() {
   }
   memcpy(packet + 1, this->tx_ptr_, payload_len);
 
+  const auto write_type = (this->tx_properties_ & ESP_GATT_CHAR_PROP_BIT_WRITE_NR) ? ESP_GATT_WRITE_TYPE_NO_RSP
+                                                                                   : ESP_GATT_WRITE_TYPE_RSP;
   esp_err_t status =
       esp_ble_gattc_write_char(this->parent_->get_gattc_if(), this->parent_->get_conn_id(), this->ch_handle_tx_,
-                               packet_len, packet, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+                               packet_len, packet, write_type, ESP_GATT_AUTH_REQ_NONE);
   if (status != ESP_OK) {
     ESP_LOGW(TAG, "esp_ble_gattc_write_char failed: %d", status);
     return false;
@@ -793,7 +806,12 @@ void EnergomeraBleComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp
         ESP_LOGW(TAG, "esp_ble_gattc_register_for_notify failed: %d (continuing)", status);
       }
 
-      uint16_t notify_en = 0x0001;
+      // Some meters (ESP32-based CE208 C4) may offer indications only and reject the notification bit
+      const bool indicate_only = (this->tx_properties_ & ESP_GATT_CHAR_PROP_BIT_NOTIFY) == 0 &&
+                                 (this->tx_properties_ & ESP_GATT_CHAR_PROP_BIT_INDICATE) != 0;
+      uint16_t notify_en = indicate_only ? 0x0002 : 0x0001;
+      ESP_LOGD(TAG, "Enabling %s on handle 0x%04X", indicate_only ? "indications" : "notifications",
+               this->ch_handle_cccd_);
       auto err = esp_ble_gattc_write_char_descr(this->parent_->get_gattc_if(), this->parent_->get_conn_id(),
                                                 this->ch_handle_cccd_, sizeof(notify_en), (uint8_t *) &notify_en,
                                                 ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
@@ -822,6 +840,11 @@ void EnergomeraBleComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp
 
       if (param->write.status == ESP_GATT_OK) {
         this->flags_.notifications_enabled = true;
+      } else if (param->write.status == ESP_GATT_REQ_NOT_SUPPORTED) {
+        // The vendor app ignores the result of this write; the meter may still report data readiness
+        ESP_LOGW(TAG, "Meter rejected subscription (status %d, properties 0x%02X), continuing anyway",
+                 param->write.status, this->tx_properties_);
+        this->flags_.notifications_enabled = true;
       } else {
         ESP_LOGW(TAG, "Failed to enable notifications: %d", param->write.status);
         SET_STATE(FsmState::ERROR);
@@ -836,9 +859,6 @@ void EnergomeraBleComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp
 
       ESP_LOGV(TAG, "Notification received (handle = 0x%04X, len = %u)", param->notify.handle, param->notify.value_len);
       this->rx_fragments_expected_ = param->notify.value[0];
-
-      if (!param->notify.is_notify)
-        break;
 
       if (!param->notify.value || param->notify.value_len == 0) {
         ESP_LOGW(TAG, "Notification with empty payload received");

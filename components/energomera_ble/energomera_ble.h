@@ -112,6 +112,7 @@ class EnergomeraBleComponent : public PollingComponent, public ble_client::BLECl
   uint16_t ch_version_{0};
   uint16_t ch_handle_tx_{0};
   uint16_t ch_handle_cccd_{0};
+  uint8_t tx_properties_{0};
   uint16_t ch_handles_rx_[RX_HANDLES_NUM]{0};
 
   uint8_t tx_buffer_[TX_BUFFER_SIZE];
