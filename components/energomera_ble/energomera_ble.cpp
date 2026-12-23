@@ -540,6 +540,8 @@ bool EnergomeraBleComponent::ble_discover_characteristics_() {
       result = false;
     } else {
       this->ch_handle_tx_ = chr->handle;
+      this->tx_properties_ = chr->properties;
+      ESP_LOGD(TAG, "TX characteristic: handle = 0x%04X, properties = 0x%02X", chr->handle, chr->properties);
     }
   }
   auto *descr = this->parent_->get_config_descriptor(this->ch_handle_tx_);
@@ -644,9 +646,11 @@ bool EnergomeraBleComponent::ble_send_next_fragment_() {
   }
   memcpy(packet + 1, this->tx_ptr_, payload_len);
 
+  const auto write_type = (this->tx_properties_ & ESP_GATT_CHAR_PROP_BIT_WRITE_NR) ? ESP_GATT_WRITE_TYPE_NO_RSP
+                                                                                   : ESP_GATT_WRITE_TYPE_RSP;
   esp_err_t status =
       esp_ble_gattc_write_char(this->parent_->get_gattc_if(), this->parent_->get_conn_id(), this->ch_handle_tx_,
-                               packet_len, packet, ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+                               packet_len, packet, write_type, ESP_GATT_AUTH_REQ_NONE);
   if (status != ESP_OK) {
     ESP_LOGW(TAG, "esp_ble_gattc_write_char failed: %d", status);
     return false;
@@ -821,6 +825,11 @@ void EnergomeraBleComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp
                 param->write.status);
 
       if (param->write.status == ESP_GATT_OK) {
+        this->flags_.notifications_enabled = true;
+      } else if (param->write.status == ESP_GATT_REQ_NOT_SUPPORTED) {
+        // CE208 C4 rejects this write, but accepts the identical one ble_client sends after REG_FOR_NOTIFY
+        ESP_LOGW(TAG, "Meter rejected subscription (status %d, properties 0x%02X), continuing anyway",
+                 param->write.status, this->tx_properties_);
         this->flags_.notifications_enabled = true;
       } else {
         ESP_LOGW(TAG, "Failed to enable notifications: %d", param->write.status);
